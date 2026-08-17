@@ -1,3 +1,4 @@
+# Version hecha por Codex
 #!/usr/bin/env python3
 """
 ITEE -> WhatsApp Automation
@@ -300,55 +301,29 @@ def _fila_clicable(item):
 
 
 def _abrir_chat_con_reintentos(page: Page, item, nombre_grupo: str) -> str:
-    """Intenta abrir el chat con varias estrategias de clic sobre el
-    contenedor real de la fila, esperando (sin volver a hacer clic de
-    inmediato) a que el encabezado del chat cambie al grupo esperado.
-    Devuelve el texto final del encabezado."""
+    """Abre el chat una sola vez y confirma que quedó activo.
+
+    WhatsApp puede interpretar un segundo clic sobre la fila ya activa como
+    una acción para quitar el foco. Por eso no se deben encadenar clics
+    normales/forzados/de ratón: se hace un único clic y se espera el título
+    del encabezado *dentro de #main*, que es el panel del chat abierto.
+    """
     fila = _fila_clicable(item)
-    titulo_encabezado = page.locator("header span[dir='auto']").first
+    encabezado = page.locator("#main header").get_by_text(
+        nombre_grupo, exact=True
+    ).first
 
-    def titulo_actual() -> str:
-        try:
-            titulo_encabezado.wait_for(state="visible", timeout=1_500)
-            return titulo_encabezado.inner_text().strip()
-        except PlaywrightTimeoutError:
-            return ""
+    try:
+        fila.scroll_into_view_if_needed(timeout=5_000)
+        fila.click(timeout=5_000)
 
-    estrategias = ("normal", "forzado", "mouse")
-
-    for estrategia in estrategias:
-        try:
-            fila.scroll_into_view_if_needed(timeout=5_000)
-        except Exception:
-            pass
-
-        try:
-            if estrategia == "normal":
-                fila.click(timeout=5_000)
-            elif estrategia == "forzado":
-                fila.click(timeout=5_000, force=True)
-            else:  # mouse: clic real en las coordenadas del elemento
-                box = fila.bounding_box()
-                if box:
-                    page.mouse.click(
-                        box["x"] + box["width"] / 2,
-                        box["y"] + box["height"] / 2,
-                    )
-        except Exception:
-            pass
-
-        # Esperamos (sin volver a hacer clic) a que el encabezado se
-        # actualice. Hacer clic de nuevo demasiado pronto puede caer sobre
-        # la fila ya abierta y "deseleccionarla".
-        limite = 10_000
-        transcurrido = 0
-        while transcurrido < limite:
-            page.wait_for_timeout(500)
-            transcurrido += 500
-            if titulo_actual() == nombre_grupo:
-                return nombre_grupo
-
-    return titulo_actual()
+        # No usamos un selector global de header: puede coincidir con un
+        # resultado de búsqueda o con otro elemento de la interfaz. #main
+        # solo contiene el chat que está realmente abierto.
+        encabezado.wait_for(state="visible", timeout=10_000)
+        return encabezado.inner_text().strip()
+    except PlaywrightTimeoutError:
+        return ""
 
 
 def buscar_y_abrir_grupo(page: Page, nombre_grupo: str) -> None:
@@ -390,9 +365,6 @@ def buscar_y_abrir_grupo(page: Page, nombre_grupo: str) -> None:
         print("[5] Grupo encontrado. Abriendo el chat...")
         texto_titulo = _abrir_chat_con_reintentos(page, item, nombre_grupo)
 
-        # Limpiamos el buscador para futuras ejecuciones (si se usó).
-        page.keyboard.press("Escape")
-
         print(f"[5] Chat abierto: '{texto_titulo}'")
         if texto_titulo != nombre_grupo:
             raise StageError(
@@ -414,12 +386,16 @@ def buscar_y_abrir_grupo(page: Page, nombre_grupo: str) -> None:
 
 def enviar_mensaje(page: Page, mensaje: str) -> None:
     try:
+        # Limitamos todos los selectores al panel principal. La barra lateral
+        # también contiene campos contenteditable (el buscador) y no debe
+        # recibir nunca el texto del mensaje.
         caja_mensaje = _localizar_primero(
             page,
             [
-                'footer div[contenteditable="true"][data-tab="10"]',
-                'footer div[contenteditable="true"][aria-label*="mensaje" i]',
-                'footer div[contenteditable="true"][aria-label*="message" i]',
+                '#main footer div[contenteditable="true"][data-tab="10"]',
+                '#main footer div[contenteditable="true"][aria-label*="mensaje" i]',
+                '#main footer div[contenteditable="true"][aria-label*="message" i]',
+                '#main footer div[contenteditable="true"]',
             ],
             WHATSAPP_SEARCH_TIMEOUT,
         )
@@ -433,20 +409,18 @@ def enviar_mensaje(page: Page, mensaje: str) -> None:
             if i < len(lineas) - 1:
                 page.keyboard.press("Shift+Enter")
 
-        # Cerramos cualquier popup de sugerencia (emoji, autocompletado) que
-        # pueda haber quedado abierto por el texto escrito, para que no se
-        # trague el intento de envío.
-        page.keyboard.press("Escape")
+        # Esperamos a que WhatsApp habilite el botón. No pulsamos Escape:
+        # WhatsApp Web puede cerrar el chat activo con esa tecla.
         page.wait_for_timeout(500)  # deja que el botón de enviar se habilite
 
         print("[6] Enviando...")
 
         def intentar_click_enviar() -> bool:
             for selector in (
-                'button[aria-label*="Enviar" i]',
-                'button[aria-label*="Send" i]',
-                'span[data-icon="send"]',
-                'span[data-icon="wds-ic-send-filled"]',
+                '#main footer button[aria-label*="Enviar" i]',
+                '#main footer button[aria-label*="Send" i]',
+                '#main footer span[data-icon="send"]',
+                '#main footer span[data-icon="wds-ic-send-filled"]',
             ):
                 loc = page.locator(selector)
                 try:
@@ -476,9 +450,8 @@ def enviar_mensaje(page: Page, mensaje: str) -> None:
                 return True  # si ya no existe la caja, asumimos que se envió
 
         if not caja_vacia():
-            # Reintento: puede que el primer clic/Enter no haya surtido
-            # efecto por un popup o por timing. Probamos una vez más.
-            page.keyboard.press("Escape")
+            # Reintento: el primer clic/Enter pudo no surtir efecto por
+            # timing. Probamos una vez más, sin cerrar el chat.
             if not intentar_click_enviar():
                 page.keyboard.press("Enter")
             page.wait_for_timeout(1_000)
