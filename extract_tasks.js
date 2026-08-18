@@ -3,12 +3,14 @@
         daySelector: 'td[data-region="day"]',
         eventSelector: 'li[data-region="event-item"]',
         eventLinkSelector: '[data-action="view-event"]',
-        eventNameSelector: '.eventname',
         courseSeparator: ' - 9º GRADO'
     };
 
     const hoy = new Date();
     hoy.setHours(0, 0, 0, 0);
+
+    const manana = new Date(hoy);
+    manana.setDate(manana.getDate() + 1);
 
     const formatearFecha = (fecha) =>
         fecha.toLocaleDateString('es-HN', {
@@ -37,43 +39,58 @@
         return fecha;
     };
 
-    const dias = [
-        ...document.querySelectorAll(CONFIG.daySelector)
-    ];
+    const limpiarTexto = (texto) => texto.replace(/\s+/g, ' ').trim();
+
+    const obtenerNombreTarea = (documento, tituloPagina) => {
+        const selectores = [
+            'h1',
+            '.page-header-headings h1',
+            '#page-header h1',
+            '.activity-header h1',
+            '.activityname'
+        ];
+
+        for (const selector of selectores) {
+            const elemento = documento.querySelector(selector);
+
+            if (elemento) {
+                const texto = limpiarTexto(elemento.innerText);
+
+                if (texto && !/moodle|calendario|calendar/i.test(texto)) {
+                    return texto;
+                }
+            }
+        }
+
+        const nombre = tituloPagina.replace(/\s*-\s*ITEE.*$/i, '').trim();
+
+        if (nombre) {
+            const partes = nombre.split(' - ');
+            return partes.length > 1 ? partes[partes.length - 1].trim() : nombre;
+        }
+
+        return 'Tarea sin nombre';
+    };
 
     const eventosEncontrados = [];
 
-    for (const dia of dias) {
+    for (const dia of document.querySelectorAll(CONFIG.daySelector)) {
         const fecha = obtenerFechaDelDia(dia);
 
+        // Excluye las fechas anteriores y el día de hoy.
         if (!fecha || fecha <= hoy) continue;
 
-        const eventos = [
-            ...dia.querySelectorAll(CONFIG.eventSelector)
-        ];
+        for (const evento of dia.querySelectorAll(CONFIG.eventSelector)) {
+            const enlace = evento.querySelector(CONFIG.eventLinkSelector);
 
-        for (const evento of eventos) {
-            const enlace = evento.querySelector(
-                CONFIG.eventLinkSelector
-            );
-
-            if (!enlace) continue;
-
-            eventosEncontrados.push({
-                fecha,
-                eventId: enlace.dataset.eventId,
-                url: enlace.href
-            });
+            if (enlace) {
+                eventosEncontrados.push({
+                    fecha,
+                    eventId: enlace.dataset.eventId,
+                    url: enlace.href
+                });
+            }
         }
-    }
-
-    if (eventosEncontrados.length === 0) {
-        return {
-            hoy: hoy.toLocaleDateString('es-HN'),
-            cantidad: 0,
-            mensaje: '',
-            tareas: []
-        };
     }
 
     const resultados = [];
@@ -84,65 +101,70 @@
 
             if (!respuesta.ok) continue;
 
-            const html = await respuesta.text();
-
-            const documento =
-                new DOMParser().parseFromString(
-                    html,
-                    'text/html'
-                );
-
-            const titulo = documento.title || '';
-            const materia = obtenerMateria(titulo);
-
-            if (!materia) continue;
+            const documento = new DOMParser().parseFromString(
+                await respuesta.text(),
+                'text/html'
+            );
+            const tituloPagina = documento.title || '';
 
             resultados.push({
-                materia,
+                materia: obtenerMateria(tituloPagina),
+                tarea: obtenerNombreTarea(documento, tituloPagina),
                 fecha: evento.fecha,
                 eventId: evento.eventId
             });
-
         } catch (error) {
-            console.error(
-                `Error procesando evento ${evento.eventId}:`,
-                error
-            );
+            console.error('Error procesando evento:', evento.eventId, error);
         }
     }
 
     const unicos = new Map();
 
     for (const resultado of resultados) {
-        const clave =
-            `${resultado.materia}|${resultado.fecha.toISOString()}`;
+        const clave = [
+            resultado.materia,
+            resultado.tarea,
+            resultado.fecha.toISOString()
+        ].join('|');
 
-        if (!unicos.has(clave)) {
-            unicos.set(clave, resultado);
-        }
+        if (!unicos.has(clave)) unicos.set(clave, resultado);
     }
 
-    const tareas = [...unicos.values()];
-
-    tareas.sort(
-        (a, b) => a.fecha - b.fecha
+    const tareas = [...unicos.values()].sort((a, b) => a.fecha - b.fecha);
+    const tareasManana = tareas.filter(
+        tarea => tarea.fecha.getTime() === manana.getTime()
     );
 
-    const mensaje = [
-        '📚 TAREAS PRÓXIMAS',
-        '',
-        ...tareas.map(
-            tarea =>
-                `• ${tarea.materia} — ${formatearFecha(tarea.fecha)}`
-        )
-    ].join('\n');
+    let mensaje;
+
+    if (tareasManana.length > 0) {
+        mensaje = [
+            '⚠️ TAREAS PARA MAÑANA',
+            '',
+            ...tareasManana.map(tarea => ` ${tarea.materia}\n ${tarea.tarea}`)
+        ].join('\n\n');
+    } else if (tareas.length > 0) {
+        mensaje = [
+            '📚 TAREAS PRÓXIMAS',
+            '',
+            ...tareas.map(
+                tarea => ` ${tarea.materia}\n ${tarea.tarea}\n ${formatearFecha(tarea.fecha)}`
+            )
+        ].join('\n\n');
+    } else {
+        mensaje = '📋 REVISIÓN DEL CALENDARIO\n\nNo se encontraron tareas futuras.';
+    }
+
+    console.log(mensaje);
 
     return {
-        hoy: hoy.toLocaleDateString('es-HN'),
+        hoy: formatearFecha(hoy),
         cantidad: tareas.length,
+        cantidadManana: tareasManana.length,
         mensaje,
         tareas: tareas.map(tarea => ({
             materia: tarea.materia,
+            tarea: tarea.tarea,
             fecha: formatearFecha(tarea.fecha)
         }))
     };

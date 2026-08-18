@@ -14,7 +14,7 @@ Ejecutar:
 
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -29,9 +29,19 @@ from playwright.sync_api import (
 # Configuración
 # --------------------------------------------------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent
+# Al ejecutarse como .py, los recursos viven junto a este archivo. En el .exe
+# de PyInstaller, los recursos integrados se extraen temporalmente en
+# _MEIPASS, mientras que .env y browser_data deben permanecer junto al .exe
+# para conservar la configuración y las sesiones entre ejecuciones.
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+    RESOURCE_DIR = BASE_DIR
+
 BROWSER_DATA_DIR = BASE_DIR / "browser_data"
-JS_FILE = BASE_DIR / "extract_tasks.js"
+JS_FILE = RESOURCE_DIR / "extract_tasks.js"
 
 ITEE_URL = "https://itee-virtual.com/"
 ITEE_DASHBOARD_URL = "https://itee-virtual.com/my/"
@@ -184,6 +194,26 @@ def ir_a_calendario(page: Page) -> None:
         raise StageError("3", f"Error inesperado al abrir el calendario: {e}")
 
 
+def ir_a_mes_siguiente(page: Page) -> None:
+    """Abre el mes siguiente usando el enlace que entrega Moodle."""
+    try:
+        enlace = page.locator('a.arrow_link.next').first
+        enlace.wait_for(state="visible", timeout=CALENDAR_TIMEOUT)
+        url_mes_siguiente = enlace.get_attribute("href")
+
+        if not url_mes_siguiente:
+            raise StageError("3", "El calendario no incluye un enlace al mes siguiente.")
+
+        page.goto(url_mes_siguiente, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
+        page.wait_for_selector('td[data-region="day"]', timeout=CALENDAR_TIMEOUT)
+    except StageError:
+        raise
+    except PlaywrightTimeoutError as e:
+        raise StageError("3", f"El mes siguiente no cargó a tiempo: {e}")
+    except Exception as e:
+        raise StageError("3", f"Error abriendo el mes siguiente: {e}")
+
+
 # --------------------------------------------------------------------------
 # Etapa 4: Extracción (JS validado)
 # --------------------------------------------------------------------------
@@ -203,6 +233,47 @@ def extraer_tareas(page: Page) -> dict:
         raise StageError("4", "El JS de extracción no devolvió un resultado válido.")
 
     return resultado
+
+
+def construir_mensaje_tareas(resultados: list[dict]) -> tuple[int, str]:
+    """Une los dos meses y conserva el formato de aviso del extractor."""
+    tareas_unicas = []
+    claves_vistas = set()
+
+    for resultado in resultados:
+        for tarea in resultado.get("tareas", []):
+            clave = (tarea.get("materia"), tarea.get("tarea"), tarea.get("fecha"))
+            if clave not in claves_vistas:
+                claves_vistas.add(clave)
+                tareas_unicas.append(tarea)
+
+    fecha_manana = date.today() + timedelta(days=1)
+    manana = f"{fecha_manana.day} de {MESES_ES[fecha_manana.month]}"
+    tareas_manana = [tarea for tarea in tareas_unicas if tarea.get("fecha") == manana]
+
+    if tareas_manana:
+        mensaje = [
+            "⚠️ TAREAS PARA MAÑANA",
+            "",
+            *[
+                f" {tarea['materia']}\n {tarea['tarea']}"
+                for tarea in tareas_manana
+            ],
+        ]
+        return len(tareas_unicas), "\n\n".join(mensaje)
+
+    if tareas_unicas:
+        mensaje = [
+            "📚 TAREAS PRÓXIMAS",
+            "",
+            *[
+                f" {tarea['materia']}\n {tarea['tarea']}\n {tarea['fecha']}"
+                for tarea in tareas_unicas
+            ],
+        ]
+        return len(tareas_unicas), "\n\n".join(mensaje)
+
+    return 0, construir_mensaje_sin_tareas()
 
 
 # --------------------------------------------------------------------------
@@ -510,17 +581,21 @@ def main() -> int:
             ir_a_calendario(page)
 
             # --- Etapa 4: Extracción ---
-            print("[4] Extrayendo tareas futuras...")
-            resultado = extraer_tareas(page)
+            # Moodle no muestra los días del mes siguiente cuando la última
+            # semana termina con el último día del mes (por ejemplo, el 31 de
+            # agosto). Por eso leemos ambos meses y combinamos las tareas.
+            print("[4] Extrayendo tareas del mes actual...")
+            resultado_actual = extraer_tareas(page)
 
-            cantidad = resultado.get("cantidad", 0)
-            mensaje = resultado.get("mensaje", "")
+            print("[4] Abriendo el mes siguiente...")
+            ir_a_mes_siguiente(page)
+            print("[4] Extrayendo tareas del mes siguiente...")
+            resultado_siguiente = extraer_tareas(page)
 
+            cantidad, mensaje = construir_mensaje_tareas(
+                [resultado_actual, resultado_siguiente]
+            )
             print(f"[4] Tareas encontradas: {cantidad}")
-
-            if cantidad == 0 or not mensaje:
-                print("No hay tareas futuras. Se enviará mensaje de revisión completa.")
-                mensaje = construir_mensaje_sin_tareas()
 
             # --- Etapa 5: WhatsApp ---
             print("[5] Abriendo WhatsApp Web...")
@@ -534,7 +609,16 @@ def main() -> int:
             enviar_mensaje(wa_page, mensaje)
 
             print("[6] Mensaje enviado correctamente.")
-            resultado_final = 0
+            print("[6] Chromium permanecerá abierto.")
+            try:
+                input(
+                    "\nProceso terminado con éxito. Chrome quedará abierto. "
+                    "Presiona Enter en esta terminal para cerrarlo..."
+                )
+            except (EOFError, KeyboardInterrupt):
+                pass
+            context.close()
+            return 0
 
         except StageError as e:
             print(f"ERROR EN ETAPA {e.stage}: {e.message}")
@@ -543,9 +627,7 @@ def main() -> int:
             print(f"ERROR INESPERADO: {e}")
             resultado_final = 1
 
-        # No cerramos Chrome automáticamente: lo dejamos abierto para poder
-        # revisar qué pasó (haya terminado bien o con error). Se cierra
-        # solo cuando el usuario lo confirme aquí.
+        # En caso de error dejamos Chrome abierto para poder revisar qué pasó.
         try:
             input(
                 "\nProceso terminado. Chrome quedará abierto. "
