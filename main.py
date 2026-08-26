@@ -114,6 +114,46 @@ def fecha_actual_es() -> str:
     return f"{hoy.day} de {MESES_ES[hoy.month]} de {hoy.year}"
 
 
+NOMBRE_A_MES = {nombre: num for num, nombre in MESES_ES.items()}
+
+
+def parsear_fecha_tarea(fecha_str: str) -> date | None:
+    """Convierte 'D de mes' (sin año) en un date real, asumiendo el año en
+    curso, o el siguiente si el mes ya quedó atrás respecto a hoy (caso
+    diciembre -> enero al leer el mes siguiente)."""
+    try:
+        dia_str, mes_nombre = fecha_str.split(" de ", 1)
+        dia = int(dia_str.strip())
+        mes_num = NOMBRE_A_MES[mes_nombre.strip()]
+    except (ValueError, KeyError):
+        return None
+
+    hoy = date.today()
+    anio = hoy.year if mes_num >= hoy.month else hoy.year + 1
+
+    try:
+        return date(anio, mes_num, dia)
+    except ValueError:
+        return None
+
+
+def emoji_alerta(fecha_tarea: date | None, hoy: date) -> str:
+    """Rojo: hoy o mañana. Amarillo: 2-3 días. Verde: 4-5 días.
+    Sin fecha reconocida o más de 5 días: sin alerta especial."""
+    if fecha_tarea is None:
+        return "📌"
+
+    dias_restantes = (fecha_tarea - hoy).days
+
+    if dias_restantes <= 1:
+        return "🔴"
+    if dias_restantes <= 3:
+        return "🟡"
+    if dias_restantes <= 5:
+        return "🟢"
+    return "📌"
+
+
 def construir_mensaje_sin_tareas() -> str:
     return (
         "📋 REVISIÓN DEL CALENDARIO\n"
@@ -135,9 +175,11 @@ def construir_mensaje_sin_tareas() -> str:
 def hay_sesion_activa(page: Page) -> bool:
     """Revisa si ya existe una sesión iniciada en ITEE."""
     try:
-        page.goto(ITEE_DASHBOARD_URL, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
+        page.goto(ITEE_DASHBOARD_URL, timeout=NAV_TIMEOUT,
+                  wait_until="domcontentloaded")
     except PlaywrightTimeoutError:
-        raise StageError("1", f"No se pudo abrir {ITEE_DASHBOARD_URL} (timeout).")
+        raise StageError(
+            "1", f"No se pudo abrir {ITEE_DASHBOARD_URL} (timeout).")
 
     # Si Moodle nos redirige a login/index.php, no hay sesión.
     if "login" in page.url:
@@ -165,7 +207,8 @@ def iniciar_sesion(page: Page, email: str, password: str) -> None:
         page.click("#loginbtn")
 
         # Esperamos a salir de la página de login (redirección al dashboard).
-        page.wait_for_url(lambda url: "login" not in url, timeout=LOGIN_TIMEOUT)
+        page.wait_for_url(lambda url: "login" not in url,
+                          timeout=LOGIN_TIMEOUT)
     except PlaywrightTimeoutError as e:
         raise StageError("2", f"No se pudo iniciar sesión en ITEE: {e}")
     except Exception as e:
@@ -202,10 +245,13 @@ def ir_a_mes_siguiente(page: Page) -> None:
         url_mes_siguiente = enlace.get_attribute("href")
 
         if not url_mes_siguiente:
-            raise StageError("3", "El calendario no incluye un enlace al mes siguiente.")
+            raise StageError(
+                "3", "El calendario no incluye un enlace al mes siguiente.")
 
-        page.goto(url_mes_siguiente, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
-        page.wait_for_selector('td[data-region="day"]', timeout=CALENDAR_TIMEOUT)
+        page.goto(url_mes_siguiente, timeout=NAV_TIMEOUT,
+                  wait_until="domcontentloaded")
+        page.wait_for_selector(
+            'td[data-region="day"]', timeout=CALENDAR_TIMEOUT)
     except StageError:
         raise
     except PlaywrightTimeoutError as e:
@@ -230,50 +276,45 @@ def extraer_tareas(page: Page) -> dict:
         raise StageError("4", f"Error ejecutando el JS de extracción: {e}")
 
     if resultado is None or "cantidad" not in resultado:
-        raise StageError("4", "El JS de extracción no devolvió un resultado válido.")
+        raise StageError(
+            "4", "El JS de extracción no devolvió un resultado válido.")
 
     return resultado
 
 
 def construir_mensaje_tareas(resultados: list[dict]) -> tuple[int, str]:
-    """Une los dos meses y conserva el formato de aviso del extractor."""
-    tareas_unicas = []
-    claves_vistas = set()
+    """Une las tareas de ambos meses (mes actual + mes siguiente) sin eliminar
+    duplicados: cada calendario mensual tiene sus propias tareas, así que no
+    existe riesgo real de repetición entre un mes y otro.
 
+    Cada tarea lleva un emoji de alerta según cuánto falta para su fecha:
+    🔴 hoy o mañana, 🟡 en 2-3 días, 🟢 en 4-5 días, 📌 más adelante o fecha
+    no reconocida.
+    """
+    tareas_totales = []
     for resultado in resultados:
-        for tarea in resultado.get("tareas", []):
-            clave = (tarea.get("materia"), tarea.get("tarea"), tarea.get("fecha"))
-            if clave not in claves_vistas:
-                claves_vistas.add(clave)
-                tareas_unicas.append(tarea)
+        tareas_totales.extend(resultado.get("tareas", []))
 
-    fecha_manana = date.today() + timedelta(days=1)
-    manana = f"{fecha_manana.day} de {MESES_ES[fecha_manana.month]}"
-    tareas_manana = [tarea for tarea in tareas_unicas if tarea.get("fecha") == manana]
+    if not tareas_totales:
+        return 0, construir_mensaje_sin_tareas()
 
-    if tareas_manana:
-        mensaje = [
-            "⚠️ TAREAS PARA MAÑANA",
-            "",
-            *[
-                f" {tarea['materia']}\n {tarea['tarea']}"
-                for tarea in tareas_manana
-            ],
-        ]
-        return len(tareas_unicas), "\n\n".join(mensaje)
+    hoy = date.today()
 
-    if tareas_unicas:
-        mensaje = [
-            "📚 TAREAS PRÓXIMAS",
-            "",
-            *[
-                f" {tarea['materia']}\n {tarea['tarea']}\n {tarea['fecha']}"
-                for tarea in tareas_unicas
-            ],
-        ]
-        return len(tareas_unicas), "\n\n".join(mensaje)
+    # Ordenamos por fecha real (las que no se pudieron parsear van al final)
+    # para que las más urgentes aparezcan primero en el mensaje.
+    tareas_con_fecha = [
+        (parsear_fecha_tarea(tarea.get("fecha", "")), tarea) for tarea in tareas_totales
+    ]
+    tareas_con_fecha.sort(key=lambda par: (par[0] is None, par[0] or date.max))
 
-    return 0, construir_mensaje_sin_tareas()
+    mensaje = ["📚 TAREAS PRÓXIMAS", ""]
+    for fecha_tarea, tarea in tareas_con_fecha:
+        emoji = emoji_alerta(fecha_tarea, hoy)
+        mensaje.append(
+            f"{emoji} {tarea['materia']}\n {tarea['tarea']}\n {tarea['fecha']}"
+        )
+
+    return len(tareas_totales), "\n\n".join(mensaje)
 
 
 # --------------------------------------------------------------------------
@@ -284,7 +325,8 @@ def abrir_whatsapp(context: BrowserContext) -> Page:
     page = context.new_page()
     try:
         print("[5] Abriendo WhatsApp Web...")
-        page.goto(WHATSAPP_URL, timeout=NAV_TIMEOUT, wait_until="domcontentloaded")
+        page.goto(WHATSAPP_URL, timeout=NAV_TIMEOUT,
+                  wait_until="domcontentloaded")
 
         # #pane-side es el contenedor de la lista de chats. Su aparición indica
         # que la sesión ya está vinculada (o que hay que escanear el QR).
@@ -296,7 +338,8 @@ def abrir_whatsapp(context: BrowserContext) -> Page:
                 "[5] No se detectó sesión de WhatsApp Web. "
                 "Escanea el código QR con tu teléfono para vincular la sesión..."
             )
-            panel_chats.wait_for(state="visible", timeout=WHATSAPP_LOAD_TIMEOUT)
+            panel_chats.wait_for(
+                state="visible", timeout=WHATSAPP_LOAD_TIMEOUT)
         print("[5] Panel de chats visible. Esperando a que se listen los chats...")
 
         # El panel puede aparecer vacío mientras WhatsApp sincroniza los chats
@@ -424,7 +467,8 @@ def buscar_y_abrir_grupo(page: Page, nombre_grupo: str) -> None:
             page.keyboard.press("Backspace")
             buscador.type(nombre_grupo, delay=50)
 
-            item = _localizar_item_grupo(page, nombre_grupo, WHATSAPP_SEARCH_TIMEOUT)
+            item = _localizar_item_grupo(
+                page, nombre_grupo, WHATSAPP_SEARCH_TIMEOUT)
             if item is None:
                 raise StageError(
                     "5",
